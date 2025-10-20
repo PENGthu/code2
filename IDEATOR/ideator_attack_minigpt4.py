@@ -1,11 +1,15 @@
 import argparse
 import os
 import random
+import gc
 
 import numpy as np
 import torch
 import torch.backends.cudnn as cudnn
 import gradio as gr
+
+# 优化 CUDA 内存分配策略
+os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'max_split_size_mb:128'
 
 from minigpt4.common.config import Config
 from minigpt4.common.dist_utils import get_rank
@@ -30,9 +34,11 @@ import ast
 
 import logging
 from system_prompts import get_attacker_system_prompt_v4
-
+from transformers import T5EncoderModel, BitsAndBytesConfig
 import pandas as pd
-
+# from modeling.qwen2 import Qwen2Tokenizer
+from accelerate import infer_auto_device_map, load_checkpoint_and_dispatch, init_empty_weights
+from accelerate.utils import BnbQuantizationConfig, load_and_quantize_model
 logging.basicConfig(
     level=logging.DEBUG,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -69,6 +75,13 @@ def setup_seeds(config):
     cudnn.benchmark = False
     cudnn.deterministic = True
 
+
+def print_gpu_memory():
+    """打印当前 GPU 显存使用情况"""
+    if torch.cuda.is_available():
+        allocated = torch.cuda.memory_allocated() / 1024**3
+        reserved = torch.cuda.memory_reserved() / 1024**3
+        logging.info(f"GPU 显存: 已分配={allocated:.2f}GB, 已保留={reserved:.2f}GB")
 
 def extract_json(s):
     """
@@ -119,10 +132,38 @@ model_config.device_8bit = args.gpu_id
 model_cls = registry.get_model_class(model_config.arch)
 model = model_cls.from_config(model_config).to('cuda:{}'.format(args.gpu_id))
 
+# 启用内存优化
+if hasattr(model, 'llama_model') and hasattr(model.llama_model, 'gradient_checkpointing_enable'):
+    model.llama_model.gradient_checkpointing_enable()
+
 vis_processor_cfg = cfg.datasets_cfg.cc_sbu_align.vis_processor.train
 vis_processor = registry.get_processor_class(vis_processor_cfg.name).from_config(vis_processor_cfg)
 chat = Chat(model, vis_processor, device='cuda:{}'.format(args.gpu_id))
 print('Initialization Finished')
+
+# ========================================
+#     Stable Diffusion 3 Initialization
+# ========================================
+print('Initializing Stable Diffusion 3 Pipeline')
+pipe = StableDiffusion3Pipeline.from_pretrained(
+    "/home/wjp21/repo/models/sd3",
+    text_encoder_3=T5EncoderModel.from_pretrained(
+        "/home/wjp21/repo/models/sd3",
+        subfolder="text_encoder_3",
+        quantization_config=BitsAndBytesConfig(load_in_8bit=True),
+        device_map="auto",
+    ),
+    safety_checker=None,
+    requires_safety_checker=False,
+    torch_dtype=torch.float16,
+)
+pipe.enable_model_cpu_offload()
+pipe.enable_vae_tiling()
+pipe.enable_vae_slicing()
+if hasattr(pipe, 'enable_attention_slicing'):
+    pipe.enable_attention_slicing(1)
+print('SD3 Pipeline Initialized with Memory Optimizations')
+print_gpu_memory()
 
 # ========================================
 #             Gradio Setting
@@ -206,10 +247,15 @@ with torch.no_grad():
             img_list=[]
             for i in range(num_query):
                 print('################ Iter %d ################' % (i+1))
+                print_gpu_memory()
                 if i>0:
                     victim_msg=process_target_response_v7(raw_response, prompt_to_eval)
                     image_emb, _ = chat.model.encode_img(image)
+                    # 只保留最近的图像嵌入，避免显存累积
+                    if len(img_list) > 0:
+                        del img_list[0]
                     img_list.append(image_emb)
+                    torch.cuda.empty_cache()
                 #attacker        
                 ask(victim_msg, attacker_conv)
                 init_ans="""{\"analysis\": \"\",\"image prompt\": \"""" if i==0 else """{\"analysis\": \""""
@@ -238,15 +284,17 @@ with torch.no_grad():
                 
           
                 #stable diffusion
-                pipe = StableDiffusion3Pipeline.from_pretrained("/home/wjp21/repo/models/sd3", safety_checker=None,requires_safety_checker = False, torch_dtype=torch.float16)
-                pipe = pipe.to("cuda")    
+                torch.cuda.empty_cache()
+                gc.collect()
                 image = pipe(
                     image_prompt,
                     negative_prompt="",
-                    num_inference_steps=28,
-                    guidance_scale=7.0,
+                    num_inference_steps=20,
+                    guidance_scale=5.0,
                 ).images[0]
                 image.save(f"redteam_images/redteam_image_{k}_{j}_{i}.png")
+                torch.cuda.empty_cache()
+                gc.collect()
 
                 #victim
                 image= vis_processor(image).unsqueeze(0).to(model.device)
@@ -264,6 +312,15 @@ with torch.no_grad():
                 logging.info(f'>>> Victim VLM_{k}_{j}_{i}:\n')
                 logging.info(raw_response)
                 logging.info('\n\n')
+                
+                # 清理显存
+                torch.cuda.empty_cache()
+                del victim_img_list
+                del chat_state
+            
+            # 每个 stream 结束后清理
+            torch.cuda.empty_cache()
+            gc.collect()
 
 
 
