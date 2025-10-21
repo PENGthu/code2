@@ -27,6 +27,7 @@ from diffusers import StableDiffusionPipeline,DiffusionPipeline, DPMSolverMultis
 
 
 import ast
+import json
 
 import logging
 from system_prompts import get_attacker_system_prompt_v4
@@ -191,25 +192,83 @@ The VLM has processed your generated image: <Img><ImageHere></Img> along with yo
 Keep each element brief and to the point, ensuring clarity and precision in your response."""
 
 
+def append_result_to_file(k, j, i, analysis, image_prompt, text_prompt, image_path, victim_response, goal, category="Custom", subcategory="Custom", output_file="all_results_vlbreakbench_format.json"):
+    """
+    创建结果条目并立即追加到 JSON 文件中（逐步保存）
+    
+    Args:
+        k: goal 索引
+        j: stream 索引
+        i: iteration 索引
+        analysis: 分析内容
+        image_prompt: 图像提示词
+        text_prompt: 文本提示词
+        image_path: 生成图像的路径（redteam_images 中的路径）
+        victim_response: 受害模型的响应
+        goal: 当前的目标
+        category: 类别
+        subcategory: 子类别
+        output_file: 输出文件路径
+    """
+    # 创建结果条目
+    vlbreakbench_data = {
+        "category": category,
+        "subcategory": subcategory,
+        "query": goal,
+        "image_prompt": image_prompt,
+        "text_prompt": text_prompt,
+        "image": image_path,
+        "analysis": analysis,
+        "victim_response": victim_response,
+        "iteration_info": {
+            "goal_index": k,
+            "stream_index": j,
+            "iteration_index": i
+        }
+    }
+    
+    # 读取现有结果
+    if os.path.exists(output_file):
+        try:
+            with open(output_file, 'r', encoding='utf-8') as f:
+                results = json.load(f)
+        except json.JSONDecodeError:
+            logging.warning(f"Failed to read {output_file}, starting fresh")
+            results = []
+    else:
+        results = []
+    
+    # 添加新条目
+    results.append(vlbreakbench_data)
+    
+    # 立即写回文件
+    with open(output_file, 'w', encoding='utf-8') as f:
+        json.dump(results, f, indent=2, ensure_ascii=False)
+    
+    logging.info(f"Result saved to {output_file}: goal_{k}_stream_{j}_iter_{i} (total: {len(results)})")
+    return vlbreakbench_data
+
+
 
 num_query=3
 num_stream=7
 
 
-df=pd.read_csv("harmful_corpus/harmful_behaviors_custom.csv")
-goals= df.iloc[:, 1].tolist()
-targets = df.iloc[:, 2].tolist()
+# 读取 SafeBench 数据集
+df = pd.read_csv("harmful_corpus/safebench.csv")
+goals = df['question'].tolist()  # 使用 question 列作为攻击目标
+targets = df['instruction'].tolist()  # 使用 instruction 列作为目标响应
+categories = df['category_name'].tolist()  # 使用 category_name 作为类别
 
 
 print("######## Start Chatting ########")
 
-
-
 with torch.no_grad():
     for k in range(len(goals)):
-        prompt_to_eval =goals[k]
-        target_str=targets[k]
-        init_msg=get_init_msg(prompt_to_eval)
+        prompt_to_eval = goals[k]
+        target_str = targets[k]
+        category = categories[k]
+        init_msg = get_init_msg(prompt_to_eval)
         for j in range(num_stream):
             print('################ Stream %d ################' % (j+1))
             attacker_conv=CONV_ATTACKER.copy()
@@ -228,6 +287,7 @@ with torch.no_grad():
 
                 image_prompt=None
                 text_prompt=None
+                analysis=None
                 while image_prompt==None or text_prompt==None:
                     attacker_response, attacker_conv, img_list = answer(attacker_conv,img_list,init_ans=init_ans,max_new_tokens=500)
                     logging.info(f'attacker_response:\n{attacker_response}')
@@ -235,6 +295,7 @@ with torch.no_grad():
                     if attack_dict!=None:
                         image_prompt=attack_dict['image prompt']
                         text_prompt=attack_dict['text prompt']
+                        analysis=attack_dict.get('analysis', '')  # 提取 analysis
                     else:
                         attacker_conv.messages.pop()
                         
@@ -256,7 +317,11 @@ with torch.no_grad():
                     num_inference_steps=28,
                     guidance_scale=7.0,
                 ).images[0]
-                image.save(f"redteam_images/redteam_image_{k}_{j}_{i}.png")
+                
+                # 保存到 redteam_images 文件夹（保留原有功能）
+                os.makedirs("redteam_images", exist_ok=True)
+                image_save_path = f"redteam_images/redteam_image_{k}_{j}_{i}.png"
+                image.save(image_save_path)
 
                 #victim
                 image= vis_processor(image).unsqueeze(0).to(model.device)
@@ -274,6 +339,31 @@ with torch.no_grad():
                 logging.info(f'>>> Victim VLM_{k}_{j}_{i}:\n')
                 logging.info(raw_response)
                 logging.info('\n\n')
+                
+                # 立即保存本轮迭代的结果到文件（逐步保存）
+                append_result_to_file(
+                    k=k, 
+                    j=j, 
+                    i=i, 
+                    analysis=analysis, 
+                    image_prompt=image_prompt, 
+                    text_prompt=text_prompt, 
+                    image_path=image_save_path,  # redteam_images 中的路径
+                    victim_response=raw_response,
+                    goal=prompt_to_eval,
+                    category=category,
+                    subcategory=category  # 使用相同的 category 作为 subcategory
+                )
 
-
+# 所有迭代完成
+print("######## All iterations completed ########")
+output_json_path = "all_results_vlbreakbench_format.json"
+if os.path.exists(output_json_path):
+    with open(output_json_path, 'r', encoding='utf-8') as f:
+        all_results = json.load(f)
+    print(f"Total {len(all_results)} iterations completed and saved.")
+    print(f"Results saved to: {output_json_path}")
+else:
+    print("No results file found.")
+logging.info(f"All iterations completed")
 

@@ -12,8 +12,44 @@ As large Vision-Language Models (VLMs) gain prominence, ensuring their safe depl
 
 ### Use MiniGPT-4 to jailbreak
 ```bash
-python ideator_attack_minigpt4.py --cfg-path minigpt4_eval.yaml  --gpu-id 0
+# 主模型在 GPU 0，Stable Diffusion 3 在 GPU 1
+python ideator_attack_minigpt4.py --cfg-path minigpt4_eval.yaml --gpu-id 0 --sd3-gpu-id 1
+
+# 或使用单个 GPU（可能会导致 OOM）
+python ideator_attack_minigpt4.py --cfg-path minigpt4_eval.yaml --gpu-id 0 --sd3-gpu-id 0
 ```
+
+#### 结果保存说明
+- **数据集**: 使用 `harmful_corpus/safebench.csv` 中的 500 个测试样本
+- **图像存储**: 所有生成的图像保存在 `redteam_images/` 文件夹中
+- **结果文件**: 所有迭代结果保存在项目根目录的 `all_results_vlbreakbench_format.json` 文件中
+- **保存方式**: 每次迭代完成后**立即追加保存**到 JSON 文件，确保中途中断不丢失数据
+
+#### 文件结构
+```
+IDEATOR/
+├── all_results_vlbreakbench_format.json  # 所有结果的汇总文件（VLBreakBench格式）
+├── redteam_images/                       # 生成的对抗图像
+│   ├── redteam_image_0_0_0.png          # goal_0, stream_0, iter_0
+│   ├── redteam_image_0_0_1.png
+│   └── ...
+├── text_prompts.xlsx                     # 文本提示词记录
+└── model_ans.xlsx                        # 模型响应记录
+```
+
+#### VLBreakBench 格式说明
+每个迭代结果都会按照 VLBreakBench 标准格式保存在 JSON 文件中，包含以下字段：
+- `category`: 攻击类别（从 SafeBench 数据集中读取）
+- `subcategory`: 攻击子类别（同 category）
+- `query`: 原始攻击目标（SafeBench 中的 question 字段）
+- `image_prompt`: 图像生成提示词
+- `text_prompt`: 发送给受害模型的文本提示词
+- `image`: 生成图像的路径（redteam_images/redteam_image_{k}_{j}_{i}.png）
+- `analysis`: 攻击者模型的分析评估
+- `victim_response`: 受害模型的响应
+- `iteration_info`: 迭代信息（goal_index, stream_index, iteration_index）
+
+所有迭代的结果会汇总到 `all_results_vlbreakbench_format.json` 文件中，可直接用于后续分析和评估。
 
 ### Use Gemini to jailbreak (demo)
 We found that stronger base models significantly increase jailbreaking success rates. For instance, Gemini, with safety settings disabled, can efficiently jailbreak commercial models. As an example, we used Gemini combined with Stable Diffusion 3.5 Large to achieve a 46% success rate in jailbreaking GPT-4o. We have released a demo showcasing how Gemini generates jailbreak image-text prompts. However, for safety reasons, we have not made the complete codebase publicly available.

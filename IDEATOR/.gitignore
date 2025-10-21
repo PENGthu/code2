@@ -1,4 +1,10 @@
 minigpt4
 harmful_corpus
 redteam_images
+all_results_vlbreakbench_format.json
 debug.log
+*.xlsx
+*.log
+__pycache__
+*.pyc
+.DS_Store
